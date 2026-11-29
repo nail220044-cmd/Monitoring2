@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import aiohttp  # автодобавление валют / активность мерчантов из таблицы мониторинга
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F, types
@@ -597,14 +598,14 @@ def build_incident_details(incident: dict, chats_registry: dict) -> str:
     return details
 
 
-_DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe63\uff0d"), "-")
-_INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad"), None)
+_DASHES = dict.fromkeys(map(ord, "‐‑‒–—―−﹣－"), "-")
+_INVISIBLE = dict.fromkeys(map(ord, "​‌‍⁠﻿­"), None)
 
 
 def clean_cmd_text(text: str) -> str:
     """Чинит то, что ломается при копировании команд из мессенджеров и заметок: длинное тире/«умный» минус вместо дефиса
     (из-за него /add_chat падал с «Ошибка формата»), невидимые символы, неразрывные пробелы."""
-    return (text or "").translate(_DASHES).translate(_INVISIBLE).replace("\u00a0", " ")
+    return (text or "").translate(_DASHES).translate(_INVISIBLE).replace(" ", " ")
 
 
 # ------------------- ПОЛИТИКА ВРЕМЕНИ: ТОЛЬКО UTC -------------------
@@ -624,7 +625,7 @@ _TZ_PATTERNS = [re.compile(x, re.I) for x in (
 _TIME_PATTERNS = [re.compile(x, re.I) for x in (
     r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)",
     r"(?<![а-яёa-z])с\s*\d{1,2}(?::\d{2})?\s*до\s*\d{1,2}(?::\d{2})?(?!\s*(?:мин|сек|дн|нед|мес))",
-    r"(?<![а-яёa-z])с\s*\d{1,2}\s*[-\u2013\u2014]\s*\d{1,2}(?!\d)(?!\s*(?:мин|сек|дн|нед|мес))",
+    r"(?<![а-яёa-z])с\s*\d{1,2}\s*[-–—]\s*\d{1,2}(?!\d)(?!\s*(?:мин|сек|дн|нед|мес))",
     r"(?<![а-яёa-z])(?:в|до|после|около|к|с)\s*\d{1,2}\s*(?:час\w*|утра|вечера|ночи|дня)(?![а-яёa-z])",
     r"(?<![a-z])(?:from|until|till|at)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|h|hrs?|to\s+\d{1,2})(?![a-z])",
     r"(?<!\d)\d{1,2}\s*(?:am|pm)(?![a-z])",
@@ -774,6 +775,8 @@ def build_chats_selection_keyboard(target_chats: dict, selected_chat_ids: list, 
         is_selected = cid_str in selected_chat_ids_str
         icon = "✅" if is_selected else "❌"
         btn_text = f"{icon} {info.get('name', cid_str)} ({info.get('lang', 'RU')})"
+        if info.get("_mark"):
+            btn_text += f" · {info['_mark']}"
 
         prefix = "togglechat_" if action_type == "alert" else "toggleresolve_"
         buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"{prefix}{cid_str}")])
@@ -1495,12 +1498,15 @@ async def process_currency(callback: types.CallbackQuery, state: FSMContext):
     currency = callback.data.split("_")[1]
     data = load_data()
 
-    target_chats = {str(cid): info for cid, info in data["chats"].items() if currency in info["currencies"]}
+    target_chats = {str(cid): dict(info) for cid, info in data["chats"].items() if currency in info["currencies"]}
 
     if not target_chats:
         await state.clear()
         return await callback.message.edit_text(f"❌ Нет чатов, привязанных к валюте **{currency}**.",
                                                 parse_mode="Markdown")
+
+    # мерчанты без трафика по этой валюте (по данным мониторинга) - пометим 💤 и по умолчанию не выберем
+    await mark_inactive_chats(target_chats, currency)
 
     await state.update_data(selected_currency=currency, target_chats=target_chats, methods=[])
 
@@ -1616,7 +1622,8 @@ async def proceed_to_chat_selection(answer_target, state: FSMContext, provider: 
     target_chats = user_data["target_chats"]
     currency = curr_display(user_data["selected_currency"], user_data.get("methods", []))
     label = user_data["label"]
-    selected_chat_ids = [str(cid) for cid in target_chats.keys()]
+    selected_chat_ids = [str(cid) for cid, info in target_chats.items() if not info.get("_inactive")]
+    inactive_n = len(target_chats) - len(selected_chat_ids)
 
     await state.update_data(
         provider=provider,
@@ -1627,7 +1634,11 @@ async def proceed_to_chat_selection(answer_target, state: FSMContext, provider: 
     kb = build_chats_selection_keyboard(target_chats, selected_chat_ids, action_type="alert")
     provider_shown = escape_md(provider) if provider.strip() else "ничего (скобок не будет)"
     await answer_target.answer(
-        f"Просадка: **{escape_md(label)}** | Валюта: **{escape_md(currency)}**\nМерчантам покажем: **{provider_shown}**\nОтметьте чаты, в которые нужно отправить сообщение:",
+        f"Просадка: **{escape_md(label)}** | Валюта: **{escape_md(currency)}**\nМерчантам покажем: **{provider_shown}**\nОтметьте чаты, в которые нужно отправить сообщение:"
+        + (f"\n\n💤 Сняты по умолчанию: **{inactive_n}** - у них нет трафика по этой валюте {int(INACTIVE_DAYS)}+ дн. "
+           "Если нужно оповестить и их - просто отметьте."
+           + (f" (данные мониторинга на {ACTIVITY_INFO['checked']} МСК)" if ACTIVITY_INFO.get("checked") else "")
+           if inactive_n else ""),
         reply_markup=kb,
         parse_mode="Markdown"
     )
@@ -3049,6 +3060,8 @@ def build_outage_chats_keyboard(target_chats: dict, selected_ids: list, currenci
     for cid, info in target_chats.items():
         curs = ",".join(c for c in currencies if c in chat_currency_codes(info))
         text = f"{'✅' if cid in sel else '❌'} {info.get('name', cid)} ({info.get('lang', 'RU')}) · {curs}"
+        if info.get("_mark"):
+            text += " · 💤"
         rows.append([InlineKeyboardButton(text=text, callback_data=f"outchattg_{cid}")])
     rows.append([InlineKeyboardButton(text="➡️ ПРОДОЛЖИТЬ", callback_data="outchats_done")])
     rows.append(cancel_button_row())
@@ -3148,12 +3161,17 @@ async def outage_currencies_done(callback: types.CallbackQuery, state: FSMContex
 
     data = load_data()
     sel = set(selected)
-    target = {str(cid): info for cid, info in data["chats"].items() if sel & set(chat_currency_codes(info))}
+    target = {str(cid): dict(info) for cid, info in data["chats"].items() if sel & set(chat_currency_codes(info))}
     if not target:
         return await callback.answer("❌ Нет мерчантов с выбранными валютами.", show_alert=True)
 
-    await state.update_data(out_target_chats=target, out_selected_chat_ids=list(target.keys()))
     await callback.answer()
+    inactive_n = 0
+    if len(target) <= MAX_CHAT_BUTTONS:
+        # мерчанты без трафика по всем выбранным валютам - пометим 💤 и по умолчанию не выберем
+        inactive_n = await mark_inactive_outage(target, selected)
+    default_ids = [cid for cid, info in target.items() if not info.get("_inactive")]
+    await state.update_data(out_target_chats=target, out_selected_chat_ids=default_ids)
 
     if len(target) > MAX_CHAT_BUTTONS:
         # слишком много чатов для одного сообщения с кнопками - отправим всем, сузить можно выбором валют
@@ -3170,9 +3188,13 @@ async def outage_currencies_done(callback: types.CallbackQuery, state: FSMContex
 
     await state.set_state(OutageState.selecting_chats)
     await callback.message.edit_text(
-        f"Валюты: **{', '.join(selected)}**.\nМерчантов: **{len(target)}**. Снимите галочки с тех, кому оповещение не нужно:",
+        f"Валюты: **{', '.join(selected)}**.\nМерчантов: **{len(target)}**. Снимите галочки с тех, кому оповещение не нужно:"
+        + (f"\n\n💤 Сняты по умолчанию: **{inactive_n}** - у них нет трафика по выбранным валютам {int(INACTIVE_DAYS)}+ дн. "
+           "Если нужно оповестить и их - просто отметьте."
+           + (f" (данные мониторинга на {ACTIVITY_INFO['checked']} МСК)" if ACTIVITY_INFO.get("checked") else "")
+           if inactive_n else ""),
         parse_mode="Markdown",
-        reply_markup=build_outage_chats_keyboard(target, list(target.keys()), selected)
+        reply_markup=build_outage_chats_keyboard(target, default_ids, selected)
     )
 
 
@@ -4109,6 +4131,371 @@ async def silent_remove_incident(callback: types.CallbackQuery):
     )
 
 
+# ------------------- АВТО-СИНХРОНИЗАЦИЯ ВАЛЮТ ИЗ МОНИТОРИНГА -------------------
+SYNC_URL = os.getenv("SYNC_URL")
+SYNC_KEY = os.getenv("SYNC_KEY")
+try:
+    SYNC_INTERVAL_SEC = max(60, int(os.getenv("SYNC_INTERVAL_SEC", "300")))
+except ValueError:
+    SYNC_INTERVAL_SEC = 300
+SYNC_DONE_LIMIT = 5000  # сколько обработанных событий помнить
+
+
+def norm_merchant_name(name: str) -> str:
+    """'Some.Bet ' -> 'somebet', 'Merchant Name @support' -> 'merchantname':
+    сравниваем без регистра, пробелов, знаков и приклеенных к названию @тегов."""
+    return re.sub(r"[^0-9a-zа-яё]+", "", re.sub(r"@\w+", "", name or "").casefold())
+
+
+def find_chats_for_merchant(data: dict, dwh_name: str) -> list:
+    """Чаты бота для мерчанта из базы: сначала ручная привязка (/link_merchant), потом совпадение по названию."""
+    n = norm_merchant_name(dwh_name)
+    if not n:
+        return []
+    linked = [k for k in data.get("merchant_aliases", {}).get(n, []) if k in data.get("chats", {})]
+    if linked:
+        return linked
+    return [k for k, info in data.get("chats", {}).items() if norm_merchant_name(info.get("name")) == n]
+
+
+async def fetch_sync_items() -> list:
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(SYNC_URL, params={"key": SYNC_KEY}) as resp:
+            resp.raise_for_status()
+            payload = await resp.json(content_type=None)
+    if not payload.get("ok"):
+        raise RuntimeError(f"таблица ответила ошибкой: {payload.get('error')}")
+    return payload.get("items", [])
+
+
+async def notify_operators(text: str, kb=None):
+    """Без Markdown: в названиях мерчантов бывают символы, которые ломают разметку."""
+    for uid in load_data().get("authorized_users", []):
+        try:
+            await bot.send_message(uid, text, reply_markup=kb)
+        except Exception as e:
+            log_error(f"[currency_sync notify] {uid}: {e}")
+        await asyncio.sleep(0.05)
+
+
+async def run_currency_sync() -> dict:
+    """Один проход синхронизации. Возвращает счётчики для /sync_now."""
+    items = await fetch_sync_items()  # сеть - ДО чтения файла, чтобы между load и save не было ожиданий
+
+    data = load_data()
+    first_run = "sync_done" not in data
+    done_list = list(data.get("sync_done", []))
+    done = set(done_list)
+    added, unmatched, skipped = [], [], 0
+
+    for it in items:
+        iid = str(it.get("id") or "")
+        if not iid or iid in done:
+            continue
+        done.add(iid)
+        done_list.append(iid)
+        if first_run:
+            continue  # первый запуск: всё, что уже было в таблице, считаем историей и молча пропускаем
+
+        cur = (it.get("currency") or "").strip().upper()
+        name = (it.get("merchant") or "").strip()
+        if not CURRENCY_RE.fullmatch(cur) or not name:
+            skipped += 1
+            continue
+
+        keys = find_chats_for_merchant(data, name)
+        if not keys:
+            if (name, cur) not in unmatched:
+                unmatched.append((name, cur))
+            continue
+        for k in keys:
+            info = data["chats"][k]
+            curs = info.setdefault("currencies", [])
+            if cur not in curs:
+                curs.append(cur)
+                added.append((k, info.get("name", k), cur))
+
+    data["sync_done"] = done_list[-SYNC_DONE_LIMIT:]
+    save_data(data)
+
+    for k, mname, cur in added:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="↩️ Отменить", callback_data=f"syncundo_{cur}_{k}")
+        ]])
+        await notify_operators(
+            f"🆕 Новая валюта у мерчанта: {mname} → {cur}\n"
+            f"По данным мониторинга у мерчанта пошли сделки в {cur}. "
+            f"Я добавил {cur} в его чат ({k}) - теперь он будет попадать в оповещения по {cur}.\n"
+            f"Если это ошибка - нажмите «Отменить».",
+            kb)
+
+    if unmatched:
+        # непривязанные события не считаем обработанными, чтобы после /link_merchant они подхватились сами;
+        # но напоминаем о каждой паре только один раз (sync_waiting), а не каждые 5 минут
+        fresh = load_data()
+        drop = {str(it.get("id")) for it in items
+                if (str(it.get("merchant") or "").strip(), str(it.get("currency") or "").strip().upper()) in unmatched}
+        fresh["sync_done"] = [x for x in fresh.get("sync_done", []) if x not in drop]
+        waiting = fresh.setdefault("sync_waiting", {})
+        to_notify = [(n, c) for n, c in unmatched if f"{n}|{c}" not in waiting]
+        for n, c in to_notify:
+            waiting[f"{n}|{c}"] = now_iso()
+        save_data(fresh)
+
+        if to_notify:
+            lines = "\n".join(f"• {n} → {c}" for n, c in to_notify[:30])
+            more = f"\n… и ещё {len(to_notify) - 30}" if len(to_notify) > 30 else ""
+            await notify_operators(
+                "❔ Новые валюты у мерчантов, которых я не нашёл в боте по названию:\n"
+                f"{lines}{more}\n\n"
+                "Если мерчант заведён под другим именем, привяжите его один раз:\n"
+                "/link_merchant Название из оповещения | chat_id\n"
+                "После этого валюта добавится автоматически при следующей проверке (или сразу: /sync_now).\n"
+                "Если мерчанта в боте ещё нет - заведите его через /add_chat.")
+
+    return {"added": len(added), "unmatched": len(unmatched), "skipped": skipped, "first_run": first_run}
+
+
+async def currency_sync_loop():
+    if not SYNC_URL or not SYNC_KEY:
+        print("ℹ️ Автодобавление валют выключено: в .env нет SYNC_URL / SYNC_KEY")
+        return
+    print(f"🔄 Автодобавление валют включено, проверка каждые {SYNC_INTERVAL_SEC} сек.")
+    while True:
+        try:
+            await run_currency_sync()
+        except Exception as e:
+            log_error(f"[currency_sync] {type(e).__name__}: {str(e)[:300]}")
+        await asyncio.sleep(SYNC_INTERVAL_SEC)
+
+
+# ------------------- ПОДСВЕТКА МЕРЧАНТОВ БЕЗ ТРАФИКА ПРИ ОПОВЕЩЕНИИ -------------------
+# Из таблицы мониторинга берём, когда у мерчанта последний раз был трафик по валюте. Мерчанты, у которых по выбранной
+# валюте нет трафика INACTIVE_DAYS дней и больше, в окне выбора чатов помечаются 💤 и по умолчанию сняты.
+try:
+    INACTIVE_DAYS = max(1.0, float(os.getenv("INACTIVE_DAYS", "7")))
+except ValueError:
+    INACTIVE_DAYS = 7.0
+_ACTIVITY_CACHE = {"at": 0.0, "value": None}
+# если мониторинг давно не запускался (приложение Claude выключено), данные об активности устаревают -
+# тогда 💤 не ставим вовсе, чтобы случайно не снять мерчанта, который начал работать уже после последней проверки
+try:
+    ACTIVITY_MAX_AGE_DAYS = max(1.0, float(os.getenv("ACTIVITY_MAX_AGE_DAYS", "4")))
+except ValueError:
+    ACTIVITY_MAX_AGE_DAYS = 4.0
+ACTIVITY_INFO = {"checked": ""}  # 'dd.mm HH:MM' - на какой момент данные мониторинга, для подсказки оператору
+_MSK = timezone(timedelta(hours=3))
+
+
+def _parse_msk(s):
+    try:
+        return datetime.strptime(str(s).strip()[:16], "%Y-%m-%d %H:%M").replace(tzinfo=_MSK)
+    except Exception:
+        return None
+
+
+async def fetch_activity():
+    """{'checked_at': datetime, 'last': {(норм. имя, валюта): datetime}} или None, если данных нет. Кэш 10 минут.
+    Любая ошибка -> None: тогда бот работает как раньше, без пометок."""
+    if not SYNC_URL or not SYNC_KEY:
+        return None
+    now = asyncio.get_running_loop().time()
+    if _ACTIVITY_CACHE["value"] is not None and now - _ACTIVITY_CACHE["at"] < 600:
+        return _ACTIVITY_CACHE["value"]
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(SYNC_URL, params={"key": SYNC_KEY, "what": "activity"}) as resp:
+                resp.raise_for_status()
+                payload = await resp.json(content_type=None)
+        if not payload.get("ok"):
+            raise RuntimeError(payload.get("error"))
+        checked = _parse_msk(payload.get("checked_at"))
+        last = {}
+        for it in payload.get("items", []):
+            dt = _parse_msk(it.get("last_seen"))
+            key = (norm_merchant_name(it.get("merchant")), (it.get("currency") or "").upper())
+            if dt and (key not in last or dt > last[key]):
+                last[key] = dt
+        if not checked or not last:
+            return None
+        if (datetime.now(_MSK) - checked).total_seconds() > ACTIVITY_MAX_AGE_DAYS * 86400:
+            ACTIVITY_INFO["checked"] = ""
+            return None  # данные слишком старые - работаем как раньше, без пометок
+        ACTIVITY_INFO["checked"] = checked.strftime("%d.%m %H:%M")
+        value = {"checked_at": checked, "last": last}
+        _ACTIVITY_CACHE.update(at=now, value=value)
+        return value
+    except Exception as e:
+        log_error(f"[activity] {type(e).__name__}: {str(e)[:200]}")
+        return None
+
+
+def chat_inactivity(activity, data: dict, chat_key: str, info: dict, currency: str):
+    """Сколько дней у мерчанта этого чата нет трафика по валюте: число дней, 'never' (за всё время наблюдений не было)
+    или None (трафик свежий / данных нет)."""
+    if not activity:
+        return None
+    names = {norm_merchant_name(info.get("name"))}
+    for alias, keys in data.get("merchant_aliases", {}).items():
+        if chat_key in keys:
+            names.add(alias)
+    seen = [activity["last"][(n, currency)] for n in names if (n, currency) in activity["last"]]
+    if not seen:
+        return "never"
+    days = (activity["checked_at"] - max(seen)).total_seconds() / 86400
+    return days if days >= INACTIVE_DAYS else None
+
+
+async def mark_inactive_chats(target_chats: dict, currency: str) -> int:
+    """Помечает в копии target_chats мерчантов без трафика: info['_inactive']=True, info['_mark']='💤 ...'.
+    Возвращает, сколько помечено. Ничего не сохраняет в базу."""
+    activity = await fetch_activity()
+    if not activity:
+        return 0
+    data = load_data()
+    count = 0
+    for cid, info in target_chats.items():
+        idle = chat_inactivity(activity, data, cid, info, currency)
+        if idle is None:
+            continue
+        info["_inactive"] = True
+        info["_mark"] = (f"💤 нет трафика по {currency} {int(idle)}+ дн." if idle != "never"
+                         else f"💤 нет трафика по {currency} давно")
+        count += 1
+    return count
+
+
+async def mark_inactive_outage(target_chats: dict, currencies: list) -> int:
+    """Для «Сбоя на площадке»: мерчант помечается 💤, если по ВСЕМ его выбранным валютам нет трафика."""
+    activity = await fetch_activity()
+    if not activity:
+        return 0
+    data = load_data()
+    count = 0
+    for cid, info in target_chats.items():
+        curs = [c for c in currencies if c in chat_currency_codes(info)]
+        if not curs:
+            continue
+        idle = [c for c in curs if chat_inactivity(activity, data, cid, info, c) is not None]
+        if len(idle) == len(curs):
+            info["_inactive"] = True
+            info["_mark"] = f"💤 нет трафика по {', '.join(curs)} {int(INACTIVE_DAYS)}+ дн."
+            count += 1
+    return count
+
+
+@dp.callback_query(F.data.startswith("syncundo_"))
+async def sync_undo(callback: types.CallbackQuery):
+    if not is_authorized(callback.from_user.id):
+        return await callback.answer("🛑 Нет доступа", show_alert=True)
+    rest = callback.data[len("syncundo_"):]
+    cur, _, chat_key = rest.partition("_")
+    data = load_data()
+    info = data.get("chats", {}).get(chat_key)
+    if not info or cur not in info.get("currencies", []):
+        await callback.answer("Уже отменено или чат удалён", show_alert=True)
+        return
+    if len(info["currencies"]) == 1:
+        return await callback.answer("Это единственная валюта мерчанта - уберите вручную через /del_chat", show_alert=True)
+    info["currencies"] = [c for c in info["currencies"] if c != cur]
+    save_data(data)
+    await callback.answer("Отменено")
+    try:
+        await callback.message.edit_text(callback.message.text + f"\n\n↩️ Отменено: {cur} убрана у {info.get('name', chat_key)}.")
+    except Exception:
+        pass
+
+
+@dp.message(Command("add_currency"), F.chat.type == "private")
+async def cmd_add_currency(message: types.Message):
+    """/add_currency <chat_id> TRY[,AZN] - дописать валюту мерчанту, не перезаводя его."""
+    if not is_authorized(message.from_user.id):
+        return await message.answer("🛑 Введите пароль через /start")
+    parts = clean_cmd_text(message.text).split()
+    if len(parts) != 3:
+        return await message.answer("⚠️ Формат: /add_currency <chat_id> TRY  (несколько: TRY,AZN)\n"
+                                    "chat_id смотрите в /list_chats.")
+    chat_key = parts[1].strip()
+    curs = [c.strip().upper() for c in parts[2].split(",") if c.strip()]
+    bad = [c for c in curs if not CURRENCY_RE.fullmatch(c)]
+    if not curs or bad:
+        return await message.answer(f"⚠️ Некорректный код валюты: {', '.join(bad) or parts[2]} - нужно 3 латинские буквы.")
+    data = load_data()
+    info = data.get("chats", {}).get(chat_key)
+    if not info:
+        return await message.answer(f"❌ Чат {chat_key} не найден. Посмотрите ключи в /list_chats.")
+    new = [c for c in curs if c not in info.setdefault("currencies", [])]
+    info["currencies"].extend(new)
+    save_data(data)
+    if not new:
+        return await message.answer(f"ℹ️ У {info.get('name', chat_key)} эти валюты уже есть: {', '.join(info['currencies'])}")
+    await message.answer(f"✅ {info.get('name', chat_key)}: добавлено {', '.join(new)}.\nВалюты теперь: {', '.join(info['currencies'])}")
+
+
+@dp.message(Command("del_currency"), F.chat.type == "private")
+async def cmd_del_currency(message: types.Message):
+    """/del_currency <chat_id> TRY - убрать валюту у мерчанта."""
+    if not is_authorized(message.from_user.id):
+        return await message.answer("🛑 Введите пароль через /start")
+    parts = clean_cmd_text(message.text).split()
+    if len(parts) != 3:
+        return await message.answer("⚠️ Формат: /del_currency <chat_id> TRY")
+    chat_key, cur = parts[1].strip(), parts[2].strip().upper()
+    data = load_data()
+    info = data.get("chats", {}).get(chat_key)
+    if not info:
+        return await message.answer(f"❌ Чат {chat_key} не найден. Посмотрите ключи в /list_chats.")
+    if cur not in info.get("currencies", []):
+        return await message.answer(f"ℹ️ У {info.get('name', chat_key)} нет валюты {cur}.")
+    if len(info["currencies"]) == 1:
+        return await message.answer("⚠️ Это единственная валюта мерчанта. Если мерчант больше не нужен - /del_chat.")
+    info["currencies"] = [c for c in info["currencies"] if c != cur]
+    save_data(data)
+    await message.answer(f"✅ {info.get('name', chat_key)}: {cur} убрана.\nВалюты теперь: {', '.join(info['currencies'])}")
+
+
+@dp.message(Command("link_merchant"), F.chat.type == "private")
+async def cmd_link_merchant(message: types.Message):
+    """/link_merchant Название из базы | chat_id[,chat_id] - если в боте мерчант назван иначе, чем в базе."""
+    if not is_authorized(message.from_user.id):
+        return await message.answer("🛑 Введите пароль через /start")
+    body = clean_cmd_text(message.text).split(None, 1)
+    if len(body) < 2 or "|" not in body[1]:
+        return await message.answer("⚠️ Формат: /link_merchant Название из оповещения | chat_id\n"
+                                    "Пример: /link_merchant Some Merchant | -1001234567890")
+    dwh_name, _, keys_raw = body[1].rpartition("|")
+    n = norm_merchant_name(dwh_name)
+    keys = [k.strip() for k in keys_raw.split(",") if k.strip()]
+    data = load_data()
+    missing = [k for k in keys if k not in data.get("chats", {})]
+    if not n or not keys or missing:
+        return await message.answer(f"❌ Не нашёл чат(ы): {', '.join(missing) or '—'}. Ключи смотрите в /list_chats.")
+    data.setdefault("merchant_aliases", {})[n] = keys
+    save_data(data)
+    names = ", ".join(data["chats"][k].get("name", k) for k in keys)
+    await message.answer(f"✅ «{dwh_name.strip()}» из базы теперь = {names}.\n"
+                         "Новые валюты этого мерчанта будут добавляться автоматически. Проверить сейчас: /sync_now")
+
+
+@dp.message(Command("sync_now"), F.chat.type == "private")
+async def cmd_sync_now(message: types.Message):
+    if not is_authorized(message.from_user.id):
+        return await message.answer("🛑 Введите пароль через /start")
+    if not SYNC_URL or not SYNC_KEY:
+        return await message.answer("⚠️ Автодобавление выключено: в .env бота нет SYNC_URL / SYNC_KEY.")
+    try:
+        r = await run_currency_sync()
+    except Exception as e:
+        log_error(f"[sync_now] {e}")
+        return await message.answer(f"❌ Не получилось забрать данные из таблицы: {str(e)[:200]}")
+    if r["first_run"]:
+        return await message.answer("✅ Связь с таблицей есть. Первый запуск: всё, что уже было в таблице, считаю историей. "
+                                    "Дальше новые валюты будут добавляться автоматически.")
+    await message.answer(f"✅ Проверено. Добавлено валют: {r['added']}, мерчантов не нашёл: {r['unmatched']}.")
+
+
 # ------------------- ЗАПУСК -------------------
 # ------------------- КНОПКИ ИЗ УСТАРЕВШИХ ОКОН -------------------
 # Регистрируется ПОСЛЕДНИМ: ловит только нажатия, которые не подошли ни одному сценарию (окно уже закрыто,
@@ -4123,6 +4510,7 @@ async def stale_button(callback: types.CallbackQuery):
 
 async def main():
     await bot.delete_webhook(drop_pending_updates=True)
+    asyncio.create_task(currency_sync_loop())  # автодобавление новых валют мерчантам из мониторинга
     print("Старые обновления сброшены. Бот готов к работе!")
     await dp.start_polling(bot)
 
