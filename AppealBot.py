@@ -4,7 +4,6 @@ import json
 import os
 import re
 import sys
-import aiohttp  # автодобавление валют / активность мерчантов из таблицы мониторинга
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F, types
@@ -4132,8 +4131,8 @@ async def silent_remove_incident(callback: types.CallbackQuery):
 
 
 # ------------------- АВТО-СИНХРОНИЗАЦИЯ ВАЛЮТ ИЗ МОНИТОРИНГА -------------------
-SYNC_URL = os.getenv("SYNC_URL")
-SYNC_KEY = os.getenv("SYNC_KEY")
+# Закрытый Telegram-канал, куда скрипт таблицы мониторинга кладёт и закрепляет файл gambet_sync.json
+SYNC_CHAT_ID = (os.getenv("SYNC_CHAT_ID") or "").strip()
 try:
     SYNC_INTERVAL_SEC = max(60, int(os.getenv("SYNC_INTERVAL_SEC", "300")))
 except ValueError:
@@ -4158,15 +4157,33 @@ def find_chats_for_merchant(data: dict, dwh_name: str) -> list:
     return [k for k, info in data.get("chats", {}).items() if norm_merchant_name(info.get("name")) == n]
 
 
+_SYNC_FILE_CACHE = {"at": 0.0, "msg_id": None, "payload": None}
+
+
+async def fetch_sync_payload(max_age_sec: float = 120) -> dict:
+    """Читает закреплённый в канале синхронизации файл gambet_sync.json (его публикует скрипт таблицы мониторинга).
+    Файл скачивается заново, только если закреплено новое сообщение. Ошибка -> исключение."""
+    if not SYNC_CHAT_ID:
+        raise RuntimeError("в .env бота нет SYNC_CHAT_ID")
+    now = asyncio.get_running_loop().time()
+    cache = _SYNC_FILE_CACHE
+    if cache["payload"] is not None and now - cache["at"] < max_age_sec:
+        return cache["payload"]
+    chat = await bot.get_chat(int(SYNC_CHAT_ID))
+    pinned = getattr(chat, "pinned_message", None)
+    if not pinned or not pinned.document:
+        raise RuntimeError("в канале синхронизации нет закреплённого файла (запустите setupSync в скрипте таблицы)")
+    if pinned.message_id != cache["msg_id"] or cache["payload"] is None:
+        tg_file = await bot.get_file(pinned.document.file_id)
+        buf = await bot.download_file(tg_file.file_path)
+        payload = json.loads(buf.read().decode("utf-8"))
+        cache.update(msg_id=pinned.message_id, payload=payload)
+    cache["at"] = now
+    return cache["payload"]
+
+
 async def fetch_sync_items() -> list:
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(SYNC_URL, params={"key": SYNC_KEY}) as resp:
-            resp.raise_for_status()
-            payload = await resp.json(content_type=None)
-    if not payload.get("ok"):
-        raise RuntimeError(f"таблица ответила ошибкой: {payload.get('error')}")
-    return payload.get("items", [])
+    return (await fetch_sync_payload()).get("events", [])
 
 
 async def notify_operators(text: str, kb=None):
@@ -4258,8 +4275,8 @@ async def run_currency_sync() -> dict:
 
 
 async def currency_sync_loop():
-    if not SYNC_URL or not SYNC_KEY:
-        print("ℹ️ Автодобавление валют выключено: в .env нет SYNC_URL / SYNC_KEY")
+    if not SYNC_CHAT_ID:
+        print("ℹ️ Автодобавление валют выключено: в .env нет SYNC_CHAT_ID")
         return
     print(f"🔄 Автодобавление валют включено, проверка каждые {SYNC_INTERVAL_SEC} сек.")
     while True:
@@ -4298,22 +4315,16 @@ def _parse_msk(s):
 async def fetch_activity():
     """{'checked_at': datetime, 'last': {(норм. имя, валюта): datetime}} или None, если данных нет. Кэш 10 минут.
     Любая ошибка -> None: тогда бот работает как раньше, без пометок."""
-    if not SYNC_URL or not SYNC_KEY:
+    if not SYNC_CHAT_ID:
         return None
     now = asyncio.get_running_loop().time()
     if _ACTIVITY_CACHE["value"] is not None and now - _ACTIVITY_CACHE["at"] < 600:
         return _ACTIVITY_CACHE["value"]
     try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(SYNC_URL, params={"key": SYNC_KEY, "what": "activity"}) as resp:
-                resp.raise_for_status()
-                payload = await resp.json(content_type=None)
-        if not payload.get("ok"):
-            raise RuntimeError(payload.get("error"))
+        payload = await fetch_sync_payload(max_age_sec=600)
         checked = _parse_msk(payload.get("checked_at"))
         last = {}
-        for it in payload.get("items", []):
+        for it in payload.get("activity", []):
             dt = _parse_msk(it.get("last_seen"))
             key = (norm_merchant_name(it.get("merchant")), (it.get("currency") or "").upper())
             if dt and (key not in last or dt > last[key]):
@@ -4483,15 +4494,16 @@ async def cmd_link_merchant(message: types.Message):
 async def cmd_sync_now(message: types.Message):
     if not is_authorized(message.from_user.id):
         return await message.answer("🛑 Введите пароль через /start")
-    if not SYNC_URL or not SYNC_KEY:
-        return await message.answer("⚠️ Автодобавление выключено: в .env бота нет SYNC_URL / SYNC_KEY.")
+    if not SYNC_CHAT_ID:
+        return await message.answer("⚠️ Автодобавление выключено: в настройках бота нет SYNC_CHAT_ID.")
+    _SYNC_FILE_CACHE["at"] = 0.0  # /sync_now всегда перечитывает закреплённый файл
     try:
         r = await run_currency_sync()
     except Exception as e:
         log_error(f"[sync_now] {e}")
-        return await message.answer(f"❌ Не получилось забрать данные из таблицы: {str(e)[:200]}")
+        return await message.answer(f"❌ Не получилось прочитать файл из канала синхронизации: {str(e)[:200]}")
     if r["first_run"]:
-        return await message.answer("✅ Связь с таблицей есть. Первый запуск: всё, что уже было в таблице, считаю историей. "
+        return await message.answer("✅ Связь с каналом синхронизации есть. Первый запуск: всё, что уже было в таблице, считаю историей. "
                                     "Дальше новые валюты будут добавляться автоматически.")
     await message.answer(f"✅ Проверено. Добавлено валют: {r['added']}, мерчантов не нашёл: {r['unmatched']}.")
 
