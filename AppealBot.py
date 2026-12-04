@@ -138,8 +138,8 @@ CHANNEL_PHRASES["EN"]["nom"] = {
 # {unaffected} (фраза про незатронутый канал), {restored}/{remaining_on} (для восстановления).
 TEMPLATES = {
     "std": {
-        "RU": "⚠️ **[{curr}]{provider_part}** Коллеги, на стороне банка наблюдаются технические трудности {affecting}. Часть платежей может завершаться отменой или проходить с задержкой. Наши системы работают штатно, поэтому останавливать трафик не нужно. Мы следим за ситуацией и сообщим вам о восстановлении.",
-        "EN": "⚠️ **[{curr}]{provider_part}** Colleagues, technical issues are observed on the bank's side {affecting}. Some payments may be cancelled or delayed. Our systems are operating normally, so there is no need to stop traffic. We are monitoring the situation and will notify you once it is restored."
+        "RU": "⚠️ **[{curr}]{provider_part}** Коллеги, на стороне банка наблюдаются технические трудности {affecting}, из-за чего могут происходить отмены и задержки платежей. Трафик приостанавливать не требуется. Мы сообщим вам о восстановлении.",
+        "EN": "⚠️ **[{curr}]{provider_part}** Colleagues, technical issues are observed on the bank's side {affecting}, which may cause cancellations and payment delays. There is no need to pause traffic. We will notify you once it is restored."
     },
     "stop": {
         "RU": "⚠️ **[{curr}]{provider_part}** Коллеги, на стороне банка ведутся технические работы {affecting}, в связи с чем могут быть отмены и снижение конверсии.\n🛑 **Просим временно остановить трафик {channels_on}.**{unaffected}\nМы сообщим вам о восстановлении.",
@@ -184,6 +184,13 @@ TEMPLATES["resolve_methods_partial"] = {
     "EN": ("✅ **[{curr}]{provider_part}** Colleagues, operations {restored} have been restored{resume}.\n"
            "⚠️ Restrictions remain in place: {remaining}. We will notify you once resolved."),
 }
+
+# Сообщения «не инцидент»: уходят мерчантам, но в список просадок не попадают и восстановления не требуют
+TEMPLATES["payout_boost"] = {
+    "RU": "📤 **[{curr}]{provider_part}** Коллеги, просим по возможности увеличить количество выплат.",
+    "EN": "📤 **[{curr}]{provider_part}** Colleagues, please increase the number of payouts where possible.",
+}
+NO_INCIDENT_TYPES = {"payout_boost", "info_custom"}
 
 TYPE_LABELS = {
     "std": "⚠️ Стандарт (проблема банка)",
@@ -259,11 +266,14 @@ def escape_md(text: str) -> str:
     return text
 
 
-def provider_part(provider: str) -> str:
+def provider_part(provider: str, currency: str = "") -> str:
     """Для текста, уходящего мерчантам: ' (Provider)' если провайдер указан, иначе пусто -
-    чтобы не оставались пустые скобки '()' в сообщении, если шаг с провайдером пропустили."""
+    чтобы не оставались пустые скобки '()' в сообщении, если шаг с провайдером пропустили.
+    Если в скобки по ошибке вписали саму валюту (вышло бы «USD (USD)»), скобки тоже не показываем."""
     p = (provider or "").strip()
-    return f" ({escape_md(p)})" if p else ""
+    if not p or (currency and p.casefold() == str(currency).strip().casefold()):
+        return ""
+    return f" ({escape_md(p)})"
 
 
 def provider_display(provider: str) -> str:
@@ -335,7 +345,7 @@ def render_template(key: str, lang: str, currency: str, provider: str, channels=
         resume=resume,
         resume_partial=resume_partial,
         curr=escape_md(curr_display(currency, methods)),
-        provider_part=provider_part(provider),
+        provider_part=provider_part(provider, currency),
         channels_on=channel_phrase(lang, "on", channels),
         affecting=channel_phrase(lang, "affecting", channels),
         unaffected=unaffected,
@@ -351,7 +361,7 @@ def render_method_resolve(lang: str, currency: str, provider: str, restored_pair
     key = "resolve_methods_partial" if remaining_pairs else "resolve_methods"
     return TEMPLATES[key][lang].format(
         curr=escape_md(currency),
-        provider_part=provider_part(provider),
+        provider_part=provider_part(provider, currency),
         restored=outage_group_phrase(lang, restored_pairs, "on"),
         resume=RESUME_PHRASES[lang] if traffic_stopped else "",
         remaining=outage_group_phrase(lang, remaining_pairs, "nom") if remaining_pairs else "",
@@ -711,6 +721,7 @@ class ResolveState(StatesGroup):
     selecting_methods = State()
     selecting_method_channels = State()
     asking_traffic = State()
+    selecting_related = State()
 
 
 class OutageState(StatesGroup):
@@ -1601,17 +1612,67 @@ async def process_label(message: types.Message, state: FSMContext):
         )
 
     await state.update_data(label=label)
-    await state.set_state(IncidentState.waiting_for_provider)
 
+    # уже есть активная просадка по этой валюте с таким же названием? Тогда бот примет новую за её повтор
+    d = await state.get_data()
+    same = same_label_incidents(d.get("selected_currency"), label)
+    if same:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✏️ Ввести другое название", callback_data="label_retry")],
+            [InlineKeyboardButton(text="➡️ Это повтор той же просадки - продолжить", callback_data="label_dupok")],
+            cancel_button_row()
+        ])
+        ids = ", ".join(str(i["id"]) for i in same)
+        return await message.answer(
+            f"⚠️ По {d.get('selected_currency')} уже есть активная просадка с названием «{label}» (id {ids}).\n"
+            "Если это ДРУГАЯ проблема (другой банк или причина) - введите другое название, например с банком: «MBank сбой», "
+            "«O!Bank задержки». Иначе при восстановлении одной закроется и вторая.\n"
+            "Если это повтор той же просадки (например, теперь со стопом трафика) - продолжайте.",
+            reply_markup=kb
+        )
+    await ask_provider(message, state, label)
+
+
+def same_label_incidents(currency: str, label: str) -> list:
+    """Активные обычные просадки этой валюты с таким же названием (без учёта регистра, пробелов и знаков)."""
+    def norm(x):
+        return re.sub(r"[^0-9a-zа-яё]+", "", (x or "").casefold())
+    n = norm(label)
+    return [i for i in load_data().get("active_incidents", [])
+            if i.get("kind") != "outage" and i.get("currency") == currency and n and norm(i.get("label")) == n]
+
+
+async def ask_provider(answer_target, state: FSMContext, label: str):
+    await state.set_state(IncidentState.waiting_for_provider)
     provider_kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➡️ Пропустить (не показывать мерчантам)", callback_data="skip_provider")],
         cancel_button_row()
     ])
-    await message.answer(
-        f"Просадка: **{escape_md(label)}**.\nЧто показать мерчантам в скобках? (например банк) - можно пропустить, тогда скобок в сообщении не будет вообще:",
+    await answer_target.answer(
+        f"Просадка: **{escape_md(label)}**.\nЧто показать мерчантам в скобках? (например метод) - можно пропустить, тогда скобок в сообщении не будет вообще:",
         parse_mode="Markdown",
         reply_markup=provider_kb
     )
+
+
+@dp.callback_query(IncidentState.waiting_for_label, F.data == "label_retry")
+async def label_retry(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await callback.message.edit_text("✏️ Введите другое название просадки (например, с банком или причиной):",
+                                     reply_markup=cancel_only_keyboard())
+
+
+@dp.callback_query(IncidentState.waiting_for_label, F.data == "label_dupok")
+async def label_dup_ok(callback: types.CallbackQuery, state: FSMContext):
+    d = await state.get_data()
+    if not d.get("label"):
+        return await callback.answer("Введите название ещё раз", show_alert=True)
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await ask_provider(callback.message, state, d["label"])
 
 
 async def proceed_to_chat_selection(answer_target, state: FSMContext, provider: str):
@@ -1705,6 +1766,8 @@ async def finish_chat_selection(callback: types.CallbackQuery, state: FSMContext
         [InlineKeyboardButton(text="⚠️ Стандарт (временные трудности)", callback_data="type_short_std")],
         [InlineKeyboardButton(text="🛑 Стандарт (временные трудности) + СТОП", callback_data="type_short_stop")],
         [InlineKeyboardButton(text="✏️ Ввести свой текст", callback_data="type_custom")],
+        [InlineKeyboardButton(text="📤 Просьба увеличить выплаты (не инцидент)", callback_data="type_payout_boost")],
+        [InlineKeyboardButton(text="📣 Свой текст без восстановления (не инцидент)", callback_data="type_info_custom")],
         cancel_button_row()
     ])
 
@@ -1719,6 +1782,26 @@ async def finish_chat_selection(callback: types.CallbackQuery, state: FSMContext
 @dp.callback_query(IncidentState.waiting_for_type, F.data.startswith("type_"))
 async def process_type(callback: types.CallbackQuery, state: FSMContext):
     msg_type = callback.data[len("type_"):]  # всё после "type_" - чтобы не ломалось на "short_std"/"short_stop"
+
+    if msg_type == "payout_boost":
+        # просьба увеличить выплаты: каналы не спрашиваем, просадку не создаём
+        user_data = await state.get_data()
+        await callback.answer()
+        await state.clear()
+        return await send_alert(
+            edit_target=True, target_msg=callback.message, currency=user_data["selected_currency"],
+            provider=user_data["provider"], label=user_data["label"], target_chats=user_data["target_chats"],
+            selected_chat_ids=user_data["selected_chat_ids"], template_key="payout_boost", channels=[],
+            methods=user_data.get("methods", []), no_incident=True)
+    if msg_type == "info_custom":
+        # свой текст без восстановления: сразу текст, без каналов и без вопроса про стоп трафика
+        await state.update_data(alert_type="info_custom", channels=[], no_incident=True)
+        await state.set_state(IncidentState.waiting_for_custom_text_ru)
+        await callback.answer()
+        return await callback.message.edit_text(
+            "📣 Сообщение БЕЗ восстановления: уйдёт выбранным мерчантам, но в список просадок не попадёт.\n"
+            "✏️ Введите текст на **русском** (уйдёт в чаты с языком RU, отправляется 1 в 1).\n" + TIME_POLICY_REMINDER,
+            parse_mode="Markdown", reply_markup=cancel_only_keyboard())
 
     # после выбора типа - выбор затронутых каналов (по умолчанию ничего не выбрано, нужно выбрать осознанно)
     await state.update_data(alert_type=msg_type, channels=[])
@@ -1811,6 +1894,8 @@ async def process_custom_text_ru(message: types.Message, state: FSMContext):
     if not has_en_chat:
         # среди выбранных чатов нет ни одного EN — не отвлекаем вторым вопросом
         await state.update_data(custom_text_en=message.text)
+        if user_data.get("no_incident"):
+            return await send_info_custom(message, state)
         return await ask_custom_stop(message, state)
 
     await state.set_state(IncidentState.waiting_for_custom_text_en)
@@ -1836,7 +1921,21 @@ async def process_custom_text_en(message: types.Message, state: FSMContext):
         return await message.answer(time_policy_message(v), reply_markup=cancel_only_keyboard())
 
     await state.update_data(custom_text_en=message.text)
+    if (await state.get_data()).get("no_incident"):
+        return await send_info_custom(message, state)
     await ask_custom_stop(message, state)
+
+
+async def send_info_custom(message: types.Message, state: FSMContext):
+    """Отправка своего текста «не инцидент»: без вопроса про стоп трафика и без создания просадки."""
+    d = await state.get_data()
+    await state.clear()
+    ru = d["custom_text_ru"]
+    await send_alert(
+        target_msg=message, currency=d["selected_currency"], provider=d["provider"], label=d["label"],
+        target_chats=d["target_chats"], selected_chat_ids=[str(x) for x in d["selected_chat_ids"]],
+        custom_texts={"RU": ru, "EN": d.get("custom_text_en") or ru}, channels=[], methods=d.get("methods", []),
+        no_incident=True)
 
 
 @dp.errors()
@@ -1944,6 +2043,12 @@ async def send_alert(*args, edit_target: bool = False, **kwargs):
     try:
         fp = alert_fingerprint(kwargs)
         dup = find_recent_duplicate(fp)
+        if not dup and kwargs.get("no_incident"):
+            seen_at = RECENT_NO_INCIDENT.get(fp)
+            now_ts = datetime.now(timezone.utc).timestamp()
+            if seen_at and now_ts - seen_at <= DUP_WINDOW_SEC:
+                return await target_msg.answer(
+                    f"⚠️ Точно такое же сообщение уже отправлено {int(now_ts - seen_at)} сек. назад - второй раз не отправляю.")
         if dup:
             inc, age = dup
             return await target_msg.answer(
@@ -1961,7 +2066,7 @@ async def send_alert(*args, edit_target: bool = False, **kwargs):
 
 async def _send_alert(target_msg: types.Message, currency: str, provider: str, label: str, target_chats: dict, selected_chat_ids: list,
                      template_key: str = None, custom_texts: dict = None, channels: list = None, methods: list = None,
-                     progress_msg=None, fingerprint: str = None, traffic_stopped: bool = None):
+                     progress_msg=None, fingerprint: str = None, traffic_stopped: bool = None, no_incident: bool = False):
     data = load_data()
     channels = normalize_channels(channels)
     methods = normalize_methods(methods, currency)
@@ -2037,7 +2142,13 @@ async def _send_alert(target_msg: types.Message, currency: str, provider: str, l
     icons = channel_icons(channels)
     icons_part = f" {icons}" if icons else ""
 
-    if sent_messages:
+    if sent_messages and no_incident:
+        # сообщение «не инцидент»: просадку не создаём, восстанавливать нечего
+        RECENT_NO_INCIDENT[fingerprint] = datetime.now(timezone.utc).timestamp()
+        kind = "Просьба увеличить выплаты" if template_key == "payout_boost" else "Сообщение"
+        report = (f"📣 {kind} по **{escape_md(curr_display(currency, methods))} ({label_shown})** отправлено в {len(sent_messages)} чат(ов).\n"
+                  "Это не инцидент - в список просадок не добавлено, восстанавливать не нужно.")
+    elif sent_messages:
         data = load_data()  # свежие данные: пока шла рассылка, файл мог измениться
         incident_id = data.get("next_incident_id", 1)
         data["next_incident_id"] = incident_id + 1
@@ -2102,7 +2213,7 @@ async def resolve_incident_start(message: types.Message):
     kb = InlineKeyboardMarkup(inline_keyboard=buttons + [cancel_button_row()])
     text = "Выберите конкретную просадку для восстановления:"
     if hidden:
-        text += f"\n\nℹ️ Скрыто дублирующих оповещений: {len(hidden)} - все их мерчанты уже есть в более важном оповещении (со стопом трафика) и закроются вместе с ним."
+        text += f"\n\nℹ️ Скрыто повторных оповещений: {len(hidden)} - это повтор той же просадки (то же название, валюта и метод), все её мерчанты уже есть в оповещении со стопом трафика и закроются вместе с ним."
     await message.answer(text, reply_markup=kb)
 
 
@@ -2386,13 +2497,17 @@ async def _run_resolve(callback: types.CallbackQuery, state: FSMContext, restore
         status_msg += f"\n\n⚠️ **Автоматически перенаправлено в General ({len(warnings)}):**\n" + "\n".join(warnings)
 
     commit_incident_state(inc_id, incident, closed=not remaining_messages, extra={"traffic_stopped": traffic})
-    swept = sweep_duplicate_restores(currency, inc_id, restored_map)
+    swept = sweep_duplicate_restores(currency, inc_id, restored_map, dup_key=incident_dup_key(incident))
     if swept:
         parts = []
         for sid, names, closed in swept:
             shown = ", ".join(escape_md(n) for n in names[:10]) + (f" и ещё {len(names) - 10}" if len(names) > 10 else "")
             parts.append(f"• id {sid}: {shown}" + (" - оповещение закрыто" if closed else ""))
-        status_msg += "\n\n🧹 **Заодно убрал из других оповещений этой валюты** (повторных сообщений им не отправлял):\n" + "\n".join(parts)
+        status_msg += "\n\n🧹 **Заодно убрал из повторных оповещений этой же просадки** (то же название, валюта и метод, повторных сообщений им не отправлял):\n" + "\n".join(parts)
+
+    # другие просадки этой валюты с теми же мерчантами (например «без стопа» после «со стопом» или другой банк) -
+    # не закрываем сами, а спрашиваем оператора
+    related = related_incidents(currency, inc_id, restored_map)
     await state.clear()
 
     for chunk_start in range(0, len(status_msg), 3500):
@@ -2400,6 +2515,69 @@ async def _run_resolve(callback: types.CallbackQuery, state: FSMContext, restore
             await callback.message.edit_text(status_msg[:3500], parse_mode="Markdown")
         else:
             await callback.message.answer(status_msg[chunk_start:chunk_start + 3500], parse_mode="Markdown")
+
+    if related:
+        await state.set_state(ResolveState.selecting_related)
+        await state.update_data(
+            rel_currency=currency, rel_source_id=inc_id, rel_related=related, rel_selected=[],
+            rel_restored_map={k: (sorted(v) if v is not None else None) for k, v in restored_map.items()})
+        await callback.message.answer(
+            f"ℹ️ У этих мерчантов по {currency} есть ещё активные просадки.\n"
+            "Если это та же проблема (например, сначала отправляли без стопа, потом со стопом) - отметьте их, "
+            "и бот тихо уберёт из них восстановленных мерчантов. Мерчантам повторно ничего не отправится.\n"
+            "Если это другая проблема (другой банк/причина) - не отмечайте.",
+            reply_markup=build_related_keyboard(related, []))
+
+
+@dp.callback_query(ResolveState.selecting_related, F.data.startswith("relsw_"))
+async def related_toggle(callback: types.CallbackQuery, state: FSMContext):
+    d = await state.get_data()
+    related = d.get("rel_related") or []
+    action = callback.data[len("relsw_"):]
+    if action == "keep":
+        await state.clear()
+        await callback.answer("Оставлено как есть")
+        try:
+            await callback.message.edit_text("↩️ Другие просадки оставлены как есть.")
+        except Exception:
+            pass
+        return
+    if action == "done":
+        selected = set(d.get("rel_selected") or [])
+        await state.clear()
+        await callback.answer()
+        if not selected:
+            try:
+                await callback.message.edit_text("↩️ Ничего не отмечено - другие просадки оставлены как есть.")
+            except Exception:
+                pass
+            return
+        swept = sweep_duplicate_restores(d["rel_currency"], d["rel_source_id"], d["rel_restored_map"], only_ids=selected)
+        lines = []
+        for sid, names, closed in swept:
+            label = next((r["label"] for r in related if r["id"] == sid), str(sid))
+            shown = ", ".join(names[:10]) + (f" и ещё {len(names) - 10}" if len(names) > 10 else "")
+            lines.append(f"• {label} (id {sid}): убраны {shown}" + (" - просадка закрыта" if closed else ""))
+        text = "🧹 Готово, повторных сообщений мерчантам не отправлял:\n" + ("\n".join(lines) if lines else "нечего было убирать")
+        try:
+            await callback.message.edit_text(text)
+        except Exception:
+            await callback.message.answer(text)
+        return
+    try:
+        rid = int(action)
+    except ValueError:
+        return await callback.answer()
+    if rid not in [r["id"] for r in related]:
+        return await callback.answer()
+    selected = list(d.get("rel_selected") or [])
+    if rid in selected:
+        selected.remove(rid)
+    else:
+        selected.append(rid)
+    await state.update_data(rel_selected=selected)
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=build_related_keyboard(related, selected))
 
 
 # ------------------- ВОССТАНОВЛЕНИЕ ПРОСАДКИ ПО МЕТОДАМ (EGP) -------------------
@@ -2800,6 +2978,16 @@ def _traffic_rank(incident: dict) -> int:
     return 2 if t is True else (1 if t is None else 0)
 
 
+def incident_dup_key(incident: dict) -> tuple:
+    """Когда две обычные просадки считаются ДУБЛЯМИ (одно и то же оповещение, отправленное повторно):
+    совпадает валюта, то, что показано мерчантам в скобках (метод), И внутреннее название просадки (там обычно банк).
+    Так просадки «MBank» и «O!Bank» по одной валюте живут независимо и не закрывают друг друга,
+    даже если в скобках у обеих один и тот же метод или ничего."""
+    def norm(x):
+        return re.sub(r"[^0-9a-zа-яё]+", "", (x or "").casefold())
+    return (incident.get("currency"), norm(incident.get("provider")), norm(incident.get("label")))
+
+
 def hidden_duplicate_incidents(active: list) -> dict:
     """{id скрываемого оповещения: id основного}. Оповещение скрываем из списка восстановления, если ВСЕ его мерчанты
     (с теми же каналами) уже есть в более важном оповещении той же валюты: восстановив основное, закроем и его."""
@@ -2816,7 +3004,7 @@ def hidden_duplicate_incidents(active: list) -> dict:
     hidden = {}
     for o in plain:
         for p in plain:
-            if p["id"] == o["id"] or p["id"] in hidden or p.get("currency") != o.get("currency"):
+            if p["id"] == o["id"] or p["id"] in hidden or incident_dup_key(p) != incident_dup_key(o):
                 continue
             if (_traffic_rank(p), p["id"]) <= (_traffic_rank(o), o["id"]):
                 continue
@@ -2828,16 +3016,49 @@ def hidden_duplicate_incidents(active: list) -> dict:
 
 
 def dup_traffic_stop(data: dict, currency: str, source_id: int, chat_key: str) -> bool:
-    """True, если этого мерчанта в другой активной обычной просадке той же валюты просили остановить трафик."""
+    """True, если этого мерчанта в ДУБЛЕ этой просадки (та же валюта и тот же банк) просили остановить трафик."""
+    source = next((x for x in data.get("active_incidents", []) if x["id"] == source_id), None)
+    source_key = incident_dup_key(source) if source else None
     for o in data.get("active_incidents", []):
         if o["id"] == source_id or o.get("kind") == "outage" or o.get("currency") != currency or has_method_pairs(o):
+            continue
+        if source_key is not None and incident_dup_key(o) != source_key:
             continue
         if incident_traffic_stopped(o) is True and any(str(m.get("chat_key", m.get("chat_id"))) == chat_key for m in o.get("messages", [])):
             return True
     return False
 
 
-def sweep_duplicate_restores(currency: str, source_id: int, restored_map: dict) -> list:
+def related_incidents(currency: str, source_id: int, restored_map: dict) -> list:
+    """Другие активные обычные просадки этой валюты, в которых есть только что восстановленные мерчанты.
+    Например, «без стопа», оставшаяся после восстановления той же проблемы «со стопом», или просадка по другому банку.
+    Бот сам их не закрывает - спрашивает оператора."""
+    out = []
+    for o in load_data().get("active_incidents", []):
+        if o["id"] == source_id or o.get("kind") == "outage" or o.get("currency") != currency or has_method_pairs(o):
+            continue
+        overlap = [m for m in o.get("messages", []) if str(m.get("chat_key", m.get("chat_id"))) in restored_map]
+        if overlap:
+            out.append({"id": o["id"], "label": o.get("label") or o.get("provider") or "без названия",
+                        "provider": (o.get("provider") or "").strip(), "traffic": incident_traffic_stopped(o),
+                        "overlap": len(overlap), "total": len(o.get("messages", []))})
+    return out
+
+
+def build_related_keyboard(related: list, selected: list):
+    sel = set(selected)
+    rows = []
+    for r in related:
+        mark = {True: "🛑 со стопом", False: "без стопа", None: "свой текст"}[r["traffic"]]
+        prov = f" ({r['provider']})" if r["provider"] else ""
+        text = f"{'✅' if r['id'] in sel else '❌'} {r['label']}{prov} · {mark} · {r['overlap']} из {r['total']} чат."
+        rows.append([InlineKeyboardButton(text=text[:120], callback_data=f"relsw_{r['id']}")])
+    rows.append([InlineKeyboardButton(text="➡️ Закрыть отмеченные", callback_data="relsw_done")])
+    rows.append([InlineKeyboardButton(text="↩️ Оставить все как есть", callback_data="relsw_keep")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def sweep_duplicate_restores(currency: str, source_id: int, restored_map: dict, dup_key: tuple = None, only_ids=None) -> list:
     """Мерчант восстановлен - убираем его (и восстановленные каналы) из ДРУГИХ активных обычных просадок этой валюты,
     без уведомления чатов (сообщение о восстановлении он уже получил). restored_map: {chat_key: set(каналов) | None (все)}.
     Возвращает [(id просадки, [имена убранных], закрыта ли)]."""
@@ -2848,6 +3069,11 @@ def sweep_duplicate_restores(currency: str, source_id: int, restored_map: dict) 
     for o in list(fresh.get("active_incidents", [])):
         if o["id"] == source_id or o.get("kind") == "outage" or o.get("currency") != currency or has_method_pairs(o):
             continue
+        if only_ids is not None:
+            if o["id"] not in only_ids:
+                continue  # оператор выбрал, какие просадки закрыть заодно - остальные не трогаем
+        elif dup_key is not None and incident_dup_key(o) != dup_key:
+            continue  # другой банк/другая просадка - не трогаем
         kept, removed = [], []
         for m in o.get("messages", []):
             key = str(m.get("chat_key", m.get("chat_id")))
@@ -2953,6 +3179,7 @@ def unlock(key):
 
 
 DUP_WINDOW_SEC = 120  # столько секунд точно такое же оповещение считается случайным повтором
+RECENT_NO_INCIDENT = {}  # отпечаток -> время отправки: защита от двойного нажатия для сообщений «не инцидент»
 
 
 def make_fingerprint(*parts) -> str:
@@ -2967,7 +3194,7 @@ def alert_fingerprint(kw: dict) -> str:
         "alert", kw.get("currency"), kw.get("label") or kw.get("provider"), kw.get("provider"),
         kw.get("template_key") or "custom", sorted(normalize_channels(kw.get("channels"))),
         sorted(kw.get("methods") or []), sorted(str(x) for x in (kw.get("selected_chat_ids") or [])),
-        ct.get("RU"), ct.get("EN"), kw.get("traffic_stopped"))
+        ct.get("RU"), ct.get("EN"), kw.get("traffic_stopped"), bool(kw.get("no_incident")))
 
 
 def outage_fingerprint(d: dict) -> str:
@@ -4419,75 +4646,128 @@ async def sync_undo(callback: types.CallbackQuery):
         pass
 
 
+def _cmd_lines(text: str, cmd: str) -> list:
+    """Команда может прийти пачкой: несколько строк в одном сообщении, каждая со своей /командой или без неё."""
+    out = []
+    for raw in clean_cmd_text(text).split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("/" + cmd):
+            line = line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ""
+        if line:
+            out.append(line)
+    return out
+
+
+async def _reply_lines(message: types.Message, lines: list):
+    text = "\n".join(lines)
+    for i in range(0, len(text), 3500):
+        await message.answer(text[i:i + 3500])
+
+
 @dp.message(Command("add_currency"), F.chat.type == "private")
 async def cmd_add_currency(message: types.Message):
-    """/add_currency <chat_id> TRY[,AZN] - дописать валюту мерчанту, не перезаводя его."""
+    """/add_currency <chat_id> TRY[,AZN] - дописать валюту мерчанту, не перезаводя его. Можно несколько строк сразу."""
     if not is_authorized(message.from_user.id):
         return await message.answer("🛑 Введите пароль через /start")
-    parts = clean_cmd_text(message.text).split()
-    if len(parts) != 3:
-        return await message.answer("⚠️ Формат: /add_currency <chat_id> TRY  (несколько: TRY,AZN)\n"
-                                    "chat_id смотрите в /list_chats.")
-    chat_key = parts[1].strip()
-    curs = [c.strip().upper() for c in parts[2].split(",") if c.strip()]
-    bad = [c for c in curs if not CURRENCY_RE.fullmatch(c)]
-    if not curs or bad:
-        return await message.answer(f"⚠️ Некорректный код валюты: {', '.join(bad) or parts[2]} - нужно 3 латинские буквы.")
+    lines = _cmd_lines(message.text, "add_currency")
+    if not lines:
+        return await message.answer("⚠️ Формат: /add_currency <chat_id> TRY  (несколько валют: TRY,AZN)\n"
+                                    "Можно сразу несколько строк - каждая с новой строки.\nchat_id смотрите в /list_chats.")
     data = load_data()
-    info = data.get("chats", {}).get(chat_key)
-    if not info:
-        return await message.answer(f"❌ Чат {chat_key} не найден. Посмотрите ключи в /list_chats.")
-    new = [c for c in curs if c not in info.setdefault("currencies", [])]
-    info["currencies"].extend(new)
+    out = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 2:
+            out.append(f"⚠️ Не понял строку: {line[:80]} (нужно: <chat_id> TRY)")
+            continue
+        chat_key = parts[0].strip()
+        curs = [c.strip().upper() for c in parts[1].split(",") if c.strip()]
+        bad = [c for c in curs if not CURRENCY_RE.fullmatch(c)]
+        if not curs or bad:
+            out.append(f"⚠️ {chat_key}: некорректный код валюты {', '.join(bad) or parts[1]} - нужно 3 латинские буквы.")
+            continue
+        info = data.get("chats", {}).get(chat_key)
+        if not info:
+            out.append(f"❌ Чат {chat_key} не найден. Посмотрите ключи в /list_chats.")
+            continue
+        new = [c for c in curs if c not in info.setdefault("currencies", [])]
+        info["currencies"].extend(new)
+        if new:
+            out.append(f"✅ {info.get('name', chat_key)}: добавлено {', '.join(new)} → {', '.join(info['currencies'])}")
+        else:
+            out.append(f"ℹ️ {info.get('name', chat_key)}: уже есть ({', '.join(info['currencies'])})")
     save_data(data)
-    if not new:
-        return await message.answer(f"ℹ️ У {info.get('name', chat_key)} эти валюты уже есть: {', '.join(info['currencies'])}")
-    await message.answer(f"✅ {info.get('name', chat_key)}: добавлено {', '.join(new)}.\nВалюты теперь: {', '.join(info['currencies'])}")
+    await _reply_lines(message, out)
 
 
 @dp.message(Command("del_currency"), F.chat.type == "private")
 async def cmd_del_currency(message: types.Message):
-    """/del_currency <chat_id> TRY - убрать валюту у мерчанта."""
+    """/del_currency <chat_id> TRY - убрать валюту у мерчанта. Можно несколько строк сразу."""
     if not is_authorized(message.from_user.id):
         return await message.answer("🛑 Введите пароль через /start")
-    parts = clean_cmd_text(message.text).split()
-    if len(parts) != 3:
+    lines = _cmd_lines(message.text, "del_currency")
+    if not lines:
         return await message.answer("⚠️ Формат: /del_currency <chat_id> TRY")
-    chat_key, cur = parts[1].strip(), parts[2].strip().upper()
     data = load_data()
-    info = data.get("chats", {}).get(chat_key)
-    if not info:
-        return await message.answer(f"❌ Чат {chat_key} не найден. Посмотрите ключи в /list_chats.")
-    if cur not in info.get("currencies", []):
-        return await message.answer(f"ℹ️ У {info.get('name', chat_key)} нет валюты {cur}.")
-    if len(info["currencies"]) == 1:
-        return await message.answer("⚠️ Это единственная валюта мерчанта. Если мерчант больше не нужен - /del_chat.")
-    info["currencies"] = [c for c in info["currencies"] if c != cur]
+    out = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 2:
+            out.append(f"⚠️ Не понял строку: {line[:80]} (нужно: <chat_id> TRY)")
+            continue
+        chat_key, cur = parts[0].strip(), parts[1].strip().upper()
+        info = data.get("chats", {}).get(chat_key)
+        if not info:
+            out.append(f"❌ Чат {chat_key} не найден. Посмотрите ключи в /list_chats.")
+        elif cur not in info.get("currencies", []):
+            out.append(f"ℹ️ У {info.get('name', chat_key)} нет валюты {cur}.")
+        elif len(info["currencies"]) == 1:
+            out.append(f"⚠️ {info.get('name', chat_key)}: {cur} - единственная валюта. Если мерчант больше не нужен - /del_chat.")
+        else:
+            info["currencies"] = [c for c in info["currencies"] if c != cur]
+            out.append(f"✅ {info.get('name', chat_key)}: {cur} убрана → {', '.join(info['currencies'])}")
     save_data(data)
-    await message.answer(f"✅ {info.get('name', chat_key)}: {cur} убрана.\nВалюты теперь: {', '.join(info['currencies'])}")
+    await _reply_lines(message, out)
 
 
 @dp.message(Command("link_merchant"), F.chat.type == "private")
 async def cmd_link_merchant(message: types.Message):
-    """/link_merchant Название из базы | chat_id[,chat_id] - если в боте мерчант назван иначе, чем в базе."""
+    """/link_merchant Название из базы | chat_id[,chat_id] - если в боте мерчант назван иначе, чем в базе.
+    Можно несколько строк сразу."""
     if not is_authorized(message.from_user.id):
         return await message.answer("🛑 Введите пароль через /start")
-    body = clean_cmd_text(message.text).split(None, 1)
-    if len(body) < 2 or "|" not in body[1]:
+    lines = _cmd_lines(message.text, "link_merchant")
+    if not lines:
         return await message.answer("⚠️ Формат: /link_merchant Название из оповещения | chat_id\n"
-                                    "Пример: /link_merchant Some Merchant | -1001234567890")
-    dwh_name, _, keys_raw = body[1].rpartition("|")
-    n = norm_merchant_name(dwh_name)
-    keys = [k.strip() for k in keys_raw.split(",") if k.strip()]
+                                    "Пример: /link_merchant Some Merchant | -1001234567890\n"
+                                    "Можно сразу несколько строк - каждая с новой строки.")
     data = load_data()
-    missing = [k for k in keys if k not in data.get("chats", {})]
-    if not n or not keys or missing:
-        return await message.answer(f"❌ Не нашёл чат(ы): {', '.join(missing) or '—'}. Ключи смотрите в /list_chats.")
-    data.setdefault("merchant_aliases", {})[n] = keys
+    aliases = data.setdefault("merchant_aliases", {})
+    out = []
+    for line in lines:
+        if "|" not in line:
+            out.append(f"⚠️ Не понял строку: {line[:80]} (нужно: Название | chat_id)")
+            continue
+        dwh_name, _, keys_raw = line.rpartition("|")
+        n = norm_merchant_name(dwh_name)
+        keys = [k.strip() for k in keys_raw.split(",") if k.strip()]
+        missing = [k for k in keys if k not in data.get("chats", {})]
+        if not n or not keys or missing:
+            out.append(f"❌ «{dwh_name.strip()}»: не нашёл чат(ы) {', '.join(missing) or '—'}. Ключи смотрите в /list_chats.")
+            continue
+        aliases[n] = keys
+        names = ", ".join(data["chats"][k].get("name", k) for k in keys)
+        out.append(f"✅ «{dwh_name.strip()}» из базы теперь = {names}")
+    # мусорные привязки (например, если несколько команд раньше ушли одним сообщением) - убираем
+    for k in [k for k in aliases if len(k) > 60]:
+        aliases.pop(k, None)
     save_data(data)
-    names = ", ".join(data["chats"][k].get("name", k) for k in keys)
-    await message.answer(f"✅ «{dwh_name.strip()}» из базы теперь = {names}.\n"
-                         "Новые валюты этого мерчанта будут добавляться автоматически. Проверить сейчас: /sync_now")
+    if any(x.startswith("✅") for x in out):
+        out.append("Новые валюты этих мерчантов будут добавляться автоматически. Проверить сейчас: /sync_now")
+    await _reply_lines(message, out)
 
 
 @dp.message(Command("sync_now"), F.chat.type == "private")
